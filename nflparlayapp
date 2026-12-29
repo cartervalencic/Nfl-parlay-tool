@@ -1,0 +1,186 @@
+"""
+NFL Correlated Parlay Evaluator - Simple Streamlit App
+------------------------------------------------------
+Plug-and-play tool: enter players + lines → get joint hit % and lift from 2026 data.
+"""
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+
+st.set_page_config(
+    page_title="NFL Parlay Correlation Tool",
+    page_icon="🏈",
+    layout="centered"
+)
+
+st.title("🏈 NFL Correlated Parlay Tool")
+st.caption("2026 season data • Joint hit rate + correlation lift")
+
+# ------------------------------------------------------------------
+# Data loading (cached so it only loads once)
+# ------------------------------------------------------------------
+@st.cache_data(show_spinner="Loading 2026 NFL data...")
+def load_stats():
+    try:
+        import nflreadpy as nfl
+        stats = nfl.load_player_stats([2026]).to_pandas()
+        return stats
+    except Exception as e:
+        st.error(f"Could not load data: {e}")
+        return None
+
+stats = load_stats()
+
+if stats is None:
+    st.stop()
+
+# ------------------------------------------------------------------
+# Helper function (same logic as the model)
+# ------------------------------------------------------------------
+def evaluate_parlay(legs, stats, min_games=5):
+    dfs = []
+    for i, leg in enumerate(legs):
+        mask = stats["player_display_name"].str.contains(leg["player"], case=False, na=False)
+        if leg.get("pos") and leg["pos"] != "Any":
+            mask &= (stats["position"] == leg["pos"])
+        
+        if leg["stat"] not in stats.columns:
+            return {"error": f"Stat '{leg['stat']}' not found"}
+        
+        temp = stats.loc[mask, ["game_id", leg["stat"]]].copy()
+        temp = temp.rename(columns={leg["stat"]: f"s{i}"})
+        temp = temp.drop_duplicates(subset=["game_id"])
+        if temp.empty:
+            return {"error": f"No games found for '{leg['player']}'"}
+        dfs.append(temp)
+
+    merged = dfs[0]
+    for d in dfs[1:]:
+        merged = pd.merge(merged, d, on="game_id", how="inner")
+
+    n = len(merged)
+    if n == 0:
+        return {"n_games": 0, "message": "No common games found"}
+
+    mask = pd.Series(True, index=merged.index)
+    individual = {}
+    for i, leg in enumerate(legs):
+        col = f"s{i}"
+        hits_i = merged[col] >= leg["line"]
+        label = f"{leg['player']} — {leg['stat'].replace('_', ' ').title()} {leg['line']}+"
+        individual[label] = {
+            "hit_rate_pct": round(float(hits_i.mean() * 100), 1),
+            "avg": round(float(merged[col].mean()), 1)
+        }
+        mask &= hits_i
+
+    p_joint = float(mask.mean())
+    rates = [v["hit_rate_pct"] / 100 for v in individual.values()]
+    p_indep = float(np.prod(rates)) if rates else 0.0
+    lift = p_joint / p_indep if p_indep > 0 else None
+
+    result = {
+        "n_games": n,
+        "hits": int(mask.sum()),
+        "P_joint_pct": round(p_joint * 100, 1),
+        "independent_pct": round(p_indep * 100, 1),
+        "lift": round(lift, 2) if lift is not None else None,
+        "legs": individual
+    }
+    if n < min_games:
+        result["warning"] = f"Small sample ({n} games) — treat with caution"
+    return result
+
+# ------------------------------------------------------------------
+# UI
+# ------------------------------------------------------------------
+st.subheader("Build Your Parlay")
+
+# How many legs?
+num_legs = st.number_input("Number of legs", min_value=2, max_value=5, value=2, step=1)
+
+STAT_OPTIONS = [
+    "passing_yards", "passing_tds",
+    "receiving_yards", "receiving_tds", "receptions",
+    "rushing_yards", "rushing_tds", "carries"
+]
+
+POS_OPTIONS = ["Any", "QB", "WR", "TE", "RB"]
+
+legs = []
+for i in range(num_legs):
+    st.markdown(f"**Leg {i+1}**")
+    col1, col2, col3, col4 = st.columns([3, 2, 1.5, 1.5])
+    
+    with col1:
+        player = st.text_input(f"Player name", key=f"player_{i}", placeholder="e.g. Joe Burrow")
+    with col2:
+        stat = st.selectbox("Stat", STAT_OPTIONS, key=f"stat_{i}")
+    with col3:
+        line = st.number_input("Line (over)", min_value=0.0, value=50.0, step=5.0, key=f"line_{i}")
+    with col4:
+        pos = st.selectbox("Pos", POS_OPTIONS, key=f"pos_{i}")
+    
+    if player.strip():
+        legs.append({
+            "player": player.strip(),
+            "stat": stat,
+            "line": line,
+            "pos": pos if pos != "Any" else None
+        })
+
+st.divider()
+
+if st.button("Evaluate Parlay", type="primary", use_container_width=True):
+    if len(legs) < 2:
+        st.warning("Please fill in at least 2 legs.")
+    else:
+        with st.spinner("Calculating..."):
+            result = evaluate_parlay(legs, stats)
+        
+        if "error" in result:
+            st.error(result["error"])
+        elif result.get("n_games", 0) == 0:
+            st.warning(result.get("message", "No common games found"))
+        else:
+            # Main metrics
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Joint Hit Rate", f"{result['P_joint_pct']}%")
+            c2.metric("Lift", result["lift"] if result["lift"] is not None else "—")
+            c3.metric("Games Together", result["n_games"])
+            c4.metric("Times Hit", f"{result['hits']} / {result['n_games']}")
+            
+            if result.get("warning"):
+                st.warning(result["warning"])
+            
+            # Interpretation
+            lift = result.get("lift")
+            if lift is not None:
+                if lift > 1.15:
+                    st.success(f"Positive correlation (lift {lift}). These outcomes moved together more than chance.")
+                elif lift < 0.9:
+                    st.info(f"Negative or weak correlation (lift {lift}). Combination hit less often than independent odds.")
+                else:
+                    st.info(f"Roughly independent (lift {lift}).")
+            
+            # Individual legs
+            st.subheader("Individual Leg Performance")
+            for label, info in result["legs"].items():
+                st.write(f"**{label}** → hit rate **{info['hit_rate_pct']}%** (avg {info['avg']})")
+            
+            st.caption("Data: 2026 NFL regular season (via nflverse). Same-game only.")
+
+st.divider()
+st.markdown("""
+**How to use**
+1. Set number of legs
+2. Type player names (partial names work)
+3. Choose stat and the over line
+4. Click **Evaluate Parlay**
+
+**Tips**
+- Use position filter if names are ambiguous
+- Lift > 1 = positive correlation (good for parlays)
+- Small samples (< 8–10 games) are less reliable
+""")
